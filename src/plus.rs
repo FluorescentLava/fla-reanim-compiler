@@ -99,9 +99,7 @@ fn rgba_png(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-/// Decode Animate's raw or chunked, single-zlib-stream ARGB bitmap data.
-/// The final header byte selects compression; raw pixels have no chunk framing.
-/// `Z_SYNC_FLUSH` terminated streams are accepted because Animate writes those.
+/// Convert an embedded Animate bitmap into a standalone image.
 pub fn bitmap_dat(data: &[u8]) -> Result<Vec<u8>> {
     if data.starts_with(b"\x89PNG") || data.starts_with(b"\xff\xd8") {
         return Ok(data.to_vec());
@@ -116,36 +114,103 @@ fn bitmap_pixels(data: &[u8]) -> Result<image::RgbaImage> {
     if data.starts_with(b"\x89PNG") || data.starts_with(b"\xff\xd8") {
         return crate::image_io::decode(data);
     }
-    ensure!(
-        data.len() >= 26 && data[..2] == [3, 5],
-        "Unsupported Animate bitmap DAT encoding; export linked PNG assets"
-    );
+    ensure!(data.len() >= 26, "Truncated Animate bitmap DAT header");
+    let bytes_per_pixel = match data[..2] {
+        [3, 3] => 1,
+        [3, 5] => 4,
+        _ => bail!(
+            "Unsupported Animate bitmap DAT encoding {:02X?}",
+            &data[..2]
+        ),
+    };
     let u16_at = |i| u16::from_le_bytes([data[i], data[i + 1]]) as usize;
     let (stride, width, height) = (u16_at(2), u16_at(4), u16_at(6));
     ensure!(
-        width > 0 && height > 0 && width <= 16384 && height <= 16384 && stride >= width * 4,
+        width > 0
+            && height > 0
+            && width <= 16384
+            && height <= 16384
+            && stride >= width * bytes_per_pixel,
         "Invalid Animate bitmap dimensions"
     );
     let size = stride
         .checked_mul(height)
         .context("Bitmap allocation overflow")?;
-    ensure!(size <= MAX_DECODED, "Animate bitmap exceeds decode limit");
-    let pixels = match data[25] {
+    let rgba_size = width * height * 4;
+    ensure!(
+        size.max(rgba_size) <= MAX_DECODED,
+        "Animate bitmap exceeds decode limit"
+    );
+    let mut payload = &data[25..];
+    let mut palette = Vec::new();
+    if bytes_per_pixel == 1 {
+        ensure!(payload.len() >= 2, "Missing Animate bitmap palette size");
+        let count = u16_at(25);
+        ensure!(
+            (1..=256).contains(&count),
+            "Invalid Animate bitmap palette size: {count}"
+        );
+        let end = 2 + count * 4;
+        let entries = payload
+            .get(2..end)
+            .context("Truncated Animate bitmap palette")?;
+        palette.extend(entries.as_chunks::<4>().0.iter().map(straight_rgba));
+        payload = &payload[end..];
+    }
+    let pixels = bitmap_rows(payload, size)?;
+    let mut rgba = Vec::with_capacity(rgba_size);
+    for row in pixels.chunks_exact(stride) {
+        if bytes_per_pixel == 1 {
+            for &index in &row[..width] {
+                let color = palette
+                    .get(index as usize)
+                    .context("Animate bitmap palette index out of range")?;
+                rgba.extend_from_slice(color);
+            }
+        } else {
+            for argb in row[..width * 4].as_chunks::<4>().0 {
+                rgba.extend_from_slice(&straight_rgba(argb));
+            }
+        }
+    }
+    image::RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .context("Invalid Animate bitmap pixel count")
+}
+
+// Both the direct pixels and the palette entries use premultiplied ARGB.
+fn straight_rgba(&[a, r, g, b]: &[u8; 4]) -> [u8; 4] {
+    let alpha = u32::from(a);
+    let straight = |c: u8| {
+        ((u32::from(c) * 255 + alpha / 2)
+            .checked_div(alpha)
+            .unwrap_or(0))
+        .min(255) as u8
+    };
+    [straight(r), straight(g), straight(b), a]
+}
+
+/// Raw rows have no framing. Compressed rows span one zlib stream split into
+/// length-prefixed chunks, which Animate may end with `Z_SYNC_FLUSH`.
+fn bitmap_rows(payload: &[u8], size: usize) -> Result<Vec<u8>> {
+    let (&flag, data) = payload
+        .split_first()
+        .context("Missing Animate bitmap compression flag")?;
+    match flag {
         0 => {
             ensure!(
-                data.len() - 26 == size,
+                data.len() == size,
                 "Invalid uncompressed Animate bitmap size"
             );
-            data[26..].to_vec()
+            Ok(data.to_vec())
         }
         1 => {
-            let (mut position, mut compressed) = (26, Vec::new());
+            let (mut position, mut compressed) = (0, Vec::new());
             loop {
                 ensure!(
                     position + 2 <= data.len(),
                     "Missing Animate bitmap chunk terminator"
                 );
-                let length = u16_at(position);
+                let length = u16::from_le_bytes([data[position], data[position + 1]]) as usize;
                 position += 2;
                 if length == 0 {
                     ensure!(position == data.len(), "Trailing Animate bitmap chunk data");
@@ -168,25 +233,49 @@ fn bitmap_pixels(data: &[u8]) -> Result<image::RgbaImage> {
                     && decoder.total_in() as usize == compressed.len(),
                 "Invalid decompressed Animate bitmap size or trailing stream"
             );
-            pixels
+            pixels.truncate(size);
+            Ok(pixels)
         }
         flag => bail!("Unsupported Animate bitmap compression flag: {flag}"),
-    };
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for row in pixels[..size].chunks_exact(stride) {
-        for argb in row[..width * 4].as_chunks::<4>().0 {
-            let a = argb[0] as u32;
-            // Adobe DAT stores premultiplied ARGB, unlike PNG's straight RGBA.
-            for channel in &argb[1..] {
-                rgba.push(
-                    ((*channel as u32 * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8,
-                );
-            }
-            rgba.push(a as u8);
-        }
     }
-    image::RgbaImage::from_raw(width as u32, height as u32, rgba)
-        .context("Invalid Animate bitmap pixel count")
+}
+
+#[cfg(test)]
+mod bitmap_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_dat_preserves_alpha_and_skips_row_padding() {
+        // Three pixels per row, four bytes per indexed row.
+        let mut header = vec![3, 3, 4, 0, 3, 0, 2, 0];
+        header.resize(24, 0);
+        header.extend_from_slice(&[1, 3, 0]);
+        header.extend_from_slice(&[0, 0, 0, 0, 128, 64, 32, 16, 255, 3, 7, 19]);
+        let rows = [0, 1, 2, 200, 2, 0, 1, 255];
+        let expected = [[0, 0, 0, 0], [128, 64, 32, 128], [3, 7, 19, 255]];
+        let colors = [0, 1, 2, 2, 0, 1].map(|i| expected[i]).concat();
+
+        let mut raw = header.clone();
+        raw.push(0);
+        raw.extend_from_slice(&rows);
+        let image = bitmap_pixels(&raw).unwrap();
+        assert_eq!(image.dimensions(), (3, 2));
+        assert_eq!(image.as_raw(), &colors);
+
+        let mut compressed = header;
+        compressed.push(1);
+        for chunk in zlib(&rows).unwrap().chunks(5) {
+            compressed.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            compressed.extend_from_slice(chunk);
+        }
+        compressed.extend_from_slice(&[0, 0]);
+        assert_eq!(bitmap_pixels(&compressed).unwrap(), image);
+
+        let start = raw.len() - rows.len();
+        raw[start] = 3;
+        assert!(bitmap_pixels(&raw).is_err());
+        assert!(bitmap_pixels(&raw[..30]).is_err());
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -297,7 +386,10 @@ impl Importer<'_> {
             if !dat.is_empty() {
                 let member = safe_member(&format!("bin/{dat}"))?;
                 if let Some(data) = self.package.get(&member) {
-                    bytes = Some(bitmap_dat(data)?);
+                    bytes = Some(
+                        bitmap_dat(data)
+                            .with_context(|| format!("FLA bitmap {name} ({member})"))?,
+                    );
                 }
             }
             for member in [href.to_string(), format!("LIBRARY/{href}")] {
